@@ -1,7 +1,7 @@
 """Readline-style inline prompt editor.
 
 ``_read_line`` implements a one-line text input with:
-  - left/right/home/end navigation
+  - left/right/home/end navigation and Ctrl+left/right word jumps
   - backspace/delete
   - Ctrl+A / Ctrl+E / Ctrl+K / Ctrl+U / Ctrl+W emacs editing bindings
   - up/down for history
@@ -22,6 +22,7 @@ import re
 import select
 import shutil
 import sys
+import unicodedata
 from collections.abc import Callable
 
 try:
@@ -41,27 +42,62 @@ class _TabEscape(Exception):
     pass
 
 
-def _redraw_input(prompt: str, buf: list, cursor: int) -> None:
-    """Redraw the input line, scrolling horizontally for long input."""
-    term_w = shutil.get_terminal_size((80, 24)).columns
-    prompt_w = _vlen(prompt)
-    avail = max(1, term_w - prompt_w - 1)
+def _read_csi(fd: int) -> bytes:
+    """Consume a whole key sequence after ESC [ so modifiers never become text."""
+    sequence = bytearray()
+    while select.select([fd], [], [], 0.05)[0]:
+        part = os.read(fd, 1)
+        if not part:
+            break
+        sequence.extend(part)
+        if b"@" <= part <= b"~":
+            return bytes(sequence)
+    return b""
 
-    text = "".join(buf)
 
-    if len(text) <= avail:
-        visible = text
-        vis_cursor = cursor
+def _word_start(buf: list[str], cursor: int, *, forward: bool) -> int:
+    """Jump between whitespace-delimited words, clamping at either end."""
+    if forward:
+        while cursor < len(buf) and not buf[cursor].isspace():
+            cursor += 1
+        while cursor < len(buf) and buf[cursor].isspace():
+            cursor += 1
     else:
-        half = avail // 2
-        start = max(0, cursor - half)
-        if start + avail > len(text):
-            start = max(0, len(text) - avail)
-        visible = text[start : start + avail]
-        vis_cursor = cursor - start
+        while cursor and buf[cursor - 1].isspace():
+            cursor -= 1
+        while cursor and not buf[cursor - 1].isspace():
+            cursor -= 1
+    return cursor
 
+
+def _cell_width(ch: str) -> int:
+    if unicodedata.category(ch) in ("Mn", "Me"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _redraw_input(prompt: str, buf: list[str], cursor: int) -> None:
+    """Keep the edit position visible without wrapping onto the next row."""
+    term_w = shutil.get_terminal_size((80, 24)).columns
+    avail = max(1, term_w - _vlen(prompt) - 1)
+
+    # Center the cursor when possible. Count terminal cells only around the
+    # cursor so arrow navigation stays cheap even for a very long paste.
+    start = end = cursor
+    left = back = 0
+    while start and left + (width := _cell_width(buf[start - 1])) <= avail // 2:
+        start -= 1
+        left += width
+    while end < len(buf) and left + back + (width := _cell_width(buf[end])) <= avail:
+        end += 1
+        back += width
+    # Near the end of the line, use spare space for earlier text.
+    while start and left + back + (width := _cell_width(buf[start - 1])) <= avail:
+        start -= 1
+        left += width
+
+    visible = "".join(buf[start:end])
     sys.stdout.write(f"\r{prompt}{visible}\033[K")
-    back = len(visible) - vis_cursor
     if back > 0:
         sys.stdout.write(f"\033[{back}D")
     sys.stdout.flush()
@@ -75,7 +111,7 @@ def _read_line(
 ) -> str:
     """Read a line with basic editing and history.
 
-    Supports left/right, home/end, backspace/delete, Ctrl+A/E/K/U/W,
+    Supports left/right, Ctrl+left/right, home/end, backspace/delete, Ctrl+A/E/K/U/W,
     up/down for history, and raises *_TabEscape* on Tab or Escape.
     If *on_idle* is provided, it is called while waiting for input. Returning
     True asks the editor to repaint its text and cursor after a screen redraw.
@@ -124,81 +160,38 @@ def _read_line(
                 esc_ready, _, _ = select.select([fd], [], [], 0.05)
                 if not esc_ready:
                     raise _TabEscape()
-                ch2 = os.read(fd, 1).decode("utf-8", errors="replace")
-                if ch2 == "[":
-                    ch3 = os.read(fd, 1).decode("utf-8", errors="replace")
-                    if ch3 == "A" and hist_pos > 0:
-                        hist[hist_pos] = "".join(buf)
-                        hist_pos -= 1
-                        buf = list(hist[hist_pos])
-                        cursor = len(buf)
-                        _redraw_input(prompt, buf, cursor)
-                    elif ch3 == "B" and hist_pos < len(hist) - 1:
-                        hist[hist_pos] = "".join(buf)
-                        hist_pos += 1
-                        buf = list(hist[hist_pos])
-                        cursor = len(buf)
-                        _redraw_input(prompt, buf, cursor)
-                    elif ch3 == "C" and cursor < len(buf):
-                        cursor += 1
-                        sys.stdout.write("\033[C")
-                        sys.stdout.flush()
-                    elif ch3 == "D" and cursor > 0:
-                        cursor -= 1
-                        sys.stdout.write("\033[D")
-                        sys.stdout.flush()
-                    elif ch3 == "H":
-                        cursor = 0
-                        _redraw_input(prompt, buf, cursor)
-                    elif ch3 == "F":
-                        cursor = len(buf)
-                        _redraw_input(prompt, buf, cursor)
-                    elif ch3 in "2345678":
-                        ch4 = os.read(fd, 1).decode("utf-8", errors="replace")
-                        if ch3 == "3" and ch4 == "~" and cursor < len(buf):
-                            buf.pop(cursor)
-                            _redraw_input(prompt, buf, cursor)
-                        elif ch3 == "2" and ch4 == "0":
-                            # Bracketed paste: \033[200~ ... \033[201~
-                            ch5 = os.read(fd, 1).decode("utf-8", errors="replace")
-                            ch6 = os.read(fd, 1).decode("utf-8", errors="replace")
-                            if ch5 == "0" and ch6 == "~":
-                                paste_chars: list[str] = []
-                                while True:
-                                    pr = os.read(fd, 1)
-                                    if not pr:
-                                        break
-                                    pb = pr[0]
-                                    if pb >= 0xC0:
-                                        if pb < 0xE0:
-                                            pr += os.read(fd, 1)
-                                        elif pb < 0xF0:
-                                            pr += os.read(fd, 2)
-                                        else:
-                                            pr += os.read(fd, 3)
-                                    pch = pr.decode("utf-8", errors="replace")
-                                    if pch == "\x1b":
-                                        p2 = os.read(fd, 1).decode("utf-8", errors="replace")
-                                        if p2 == "[":
-                                            p3 = os.read(fd, 1).decode("utf-8", errors="replace")
-                                            p4 = os.read(fd, 1).decode("utf-8", errors="replace")
-                                            p5 = os.read(fd, 1).decode("utf-8", errors="replace")
-                                            p6 = os.read(fd, 1).decode("utf-8", errors="replace")
-                                            if p3 + p4 + p5 + p6 == "201~":
-                                                break
-                                        continue
-                                    if pch == "\r":
-                                        continue  # skip CR (part of \r\n)
-                                    if pch == "\n":
-                                        paste_chars.append(" ")
-                                    elif pch.isprintable():
-                                        paste_chars.append(pch)
-                                if paste_chars:
-                                    buf[cursor:cursor] = paste_chars
-                                    cursor += len(paste_chars)
-                                    _redraw_input(prompt, buf, cursor)
-                else:
+                if os.read(fd, 1) != b"[":
                     raise _TabEscape()
+                key = _read_csi(fd)
+                if (key == b"A" and hist_pos > 0) or (key == b"B" and hist_pos < len(hist) - 1):
+                    hist[hist_pos] = "".join(buf)
+                    hist_pos += -1 if key == b"A" else 1
+                    buf = list(hist[hist_pos])
+                    cursor = len(buf)
+                elif key == b"C":
+                    cursor = min(cursor + 1, len(buf))
+                elif key == b"D":
+                    cursor = max(cursor - 1, 0)
+                elif key in (b"1;5C", b"1;5D"):
+                    cursor = _word_start(buf, cursor, forward=key == b"1;5C")
+                elif key == b"H":
+                    cursor = 0
+                elif key == b"F":
+                    cursor = len(buf)
+                elif key == b"3~" and cursor < len(buf):
+                    buf.pop(cursor)
+                elif key == b"200~":
+                    paste = bytearray()
+                    while not paste.endswith(b"\033[201~"):
+                        part = os.read(fd, 1)
+                        if not part:
+                            break
+                        paste.extend(part)
+                    text = paste.removesuffix(b"\033[201~").decode("utf-8", errors="replace")
+                    paste_chars = [c for c in text.replace("\n", " ") if c.isprintable()]
+                    buf[cursor:cursor] = paste_chars
+                    cursor += len(paste_chars)
+                _redraw_input(prompt, buf, cursor)
 
             elif ch == "\t":
                 raise _TabEscape()
@@ -237,12 +230,9 @@ def _read_line(
                 _redraw_input(prompt, buf, cursor)
 
             elif ch == "\x17":
-                while cursor > 0 and buf[cursor - 1] == " ":
-                    buf.pop(cursor - 1)
-                    cursor -= 1
-                while cursor > 0 and buf[cursor - 1] != " ":
-                    buf.pop(cursor - 1)
-                    cursor -= 1
+                start = _word_start(buf, cursor, forward=False)
+                del buf[start:cursor]
+                cursor = start
                 _redraw_input(prompt, buf, cursor)
 
             elif ch.isprintable():

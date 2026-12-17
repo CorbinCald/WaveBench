@@ -220,3 +220,45 @@ def test_editor_recalls_legacy_history_with_arrow_keys(
     assert " halo piston" in output
     assert r"\040" not in output
     assert "_HiStOrY_V2_" not in output
+
+
+@pytest.mark.parametrize(
+    ("movement", "expected"),
+    [
+        (b"\033[1;5D" * 2, "one   |two three"),
+        (b"\033[H\033[1;5C", "one   |two three"),
+        (b"\033[1;5D" * 4, "|one   two three"),
+        (b"\033[H" + b"\033[1;5C" * 4, "one   two three|"),
+    ],
+)
+def test_editor_ctrl_arrows_move_between_word_starts(pty_stdin, movement, expected) -> None:
+    master, _ = pty_stdin
+    with hold_raw():
+        os.write(master, b"one   two three" + movement + b"|\r")
+        assert _read_line("> ") == expected
+
+
+@pytest.mark.parametrize(
+    ("line", "movement", "visible", "position", "back"),
+    [
+        ("abcdefghijklmnopqrst", b"\033[D" * 20, "abcdefghi", 0, 9),
+        ("abcdefghijklmnopqrst", b"\033[H" + b"\033[C" * 20, "lmnopqrst", 20, 0),
+        ("東京駅まで歩く", b"\033[D" * 3, "駅まで歩", 4, 4),
+    ],
+)
+def test_editor_arrows_scroll_past_both_edges(
+    pty_stdin, monkeypatch, capsys, line, movement, visible, position, back
+) -> None:
+    monkeypatch.setenv("COLUMNS", "12")
+    master, _ = pty_stdin
+
+    def check_cursor() -> None:
+        cursor_move = f"\033[{back}D" if back else ""
+        assert capsys.readouterr().out.endswith(f"\r> {visible}\033[K{cursor_move}")
+        os.write(master, b"|\r")
+
+    with hold_raw():
+        os.write(master, b"\033[200~" + line.encode() + b"\033[201~" + movement)
+        result = _read_line("> ", on_idle=check_cursor, idle_timeout=0.01)
+
+    assert result == line[:position] + "|" + line[position:]
