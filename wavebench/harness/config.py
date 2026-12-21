@@ -24,7 +24,7 @@ class Limits:
     output_chars: int = 32_000
     read_chars: int = 100_000
     diagnostic_bytes: int = 8 * 1024 * 1024
-    workspace_bytes: int = 512 * 1024 * 1024
+    workspace_bytes: int = 1024 * 1024 * 1024
     parallel_calls: int = 4
     batch_calls: int = 64
     process_concurrency: int = 4

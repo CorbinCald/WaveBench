@@ -657,7 +657,7 @@ per phase, then ends the phase.
 | Subagents at once / total per model | 4 (2–5) / 8 |
 | Subagent working requests / final handoff / active time / report | 40 / 1 request + 1 correction if needed / 600 seconds / 6,000 characters |
 | File data / project source data | 8 MiB per file / 128 MiB |
-| Total source, runtime and dependency storage | 512 MiB, monitored during subprocesses |
+| Total source, runtime and dependency storage | 1 GiB, monitored during subprocesses |
 | Project execution attempts | **One initial run, plus one retry only after failure** |
 
 Context estimates use provider usage where available. Local counting uses
