@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from itertools import pairwise
 from statistics import fmean, median
@@ -27,6 +28,9 @@ _PALETTE = {
 } | {232 + n: (8 + 10 * n,) * 3 for n in range(24)}
 
 _ANY_COLOR = re.compile(r"\033\[38;(?:2;(\d+);(\d+);(\d+)|5;(\d+))m")
+
+# Texture limits that light every dot, for tests of the water's shape and shade.
+_FULLY_LIT = ((math.inf,) * 4,) * 4
 
 
 @pytest.fixture(autouse=True)
@@ -278,10 +282,31 @@ def test_tracker_wave_volume_scales_to_each_run() -> None:
     assert tracker._wave_volume_factor(8_000) == 1.0
 
 
-def test_surface_fill_mask_samples_both_braille_columns() -> None:
-    mask = wave_mod._surface_fill_mask([0.2, 2.8], row=0, col=0)
+def _water_dots(surface: list[float], row: int, col: int) -> int:
+    """Measure which of a character's dots have their center at or below *surface*."""
+    return sum(
+        bit
+        for subrow, bits in enumerate(wave_mod._BRAILLE_DOT_BITS)
+        for subcol, bit in enumerate(bits)
+        if row * 4 + subrow + 0.5 >= surface[col * 2 + subcol]
+    )
 
-    assert mask == 0xC7
+
+def test_outline_lookups_agree_with_measuring_every_dot() -> None:
+    """Crests at every height, on dot centers and far beyond the screen included."""
+    assert _water_dots([0.2, 2.8], row=0, col=0) == 0xC7
+    height = 3
+    tables = wave_mod._dot_tables(height)
+    for y in (-1000.0, *(n / 4 for n in range(-12, 72)), 1000.0):
+        [first_dot] = wave_mod._dot_rows([y], height * 4)
+        for row in range(height):
+            left_from, right_from, left_dot, right_dot = (
+                table[(height - row) * 4 :][first_dot] for table in tables
+            )
+            water = _water_dots([y, y], row, 0)
+            assert left_from | right_from == water
+            assert left_dot | right_dot == water & ~_water_dots([y + 1, y + 1], row, 0)
+            assert not (left_from | left_dot) & 0xB8, "the left column has its own dots"
 
 
 def test_foreground_gradient_tracks_depth_below_local_surface(monkeypatch) -> None:
@@ -440,7 +465,7 @@ def test_water_has_a_continuous_crest_and_a_connected_body(
 ) -> None:
     """Caustics leave fine texture, but never cut empty bands through the water."""
     for intensity in (0.0, 0.5, 1.0):
-        for tick in (0, 40, 100):
+        for tick in (0, 40.4, 100):
             surfaces = wave_mod._idle_wave_surfaces(tick, width * 2, height, intensity, None)
             foreground = surfaces[-1]
             skyline = [min(ys) for ys in zip(*surfaces, strict=True)]
@@ -449,13 +474,13 @@ def test_water_has_a_continuous_crest_and_a_connected_body(
             for row_index, rendered in enumerate(rows):
                 visible = re.sub(r"\033\[[0-9;]*m", "", rendered)
                 for col, glyph in enumerate(visible):
-                    water = wave_mod._surface_fill_mask(foreground, row_index, col)
+                    water = _water_dots(foreground, row_index, col)
                     if not water:
                         continue
                     mask = ord(glyph) - 0x2800 if glyph != " " else 0
                     water_dots += water.bit_count()
                     lit_dots += (mask & water).bit_count()
-                    assert mask & ~wave_mod._surface_fill_mask(skyline, row_index, col) == 0
+                    assert mask & ~_water_dots(skyline, row_index, col) == 0
                     if water == 0xFF:
                         assert mask, "submerged cells must retain some water between highlights"
                     for subcol in range(2):
@@ -513,17 +538,13 @@ def test_rear_water_cutout_follows_the_contour_in_dot_steps(colored, monkeypatch
         lambda *_args: ([100.0] * 6, [0.2] * 6, foreground),
     )
     # Fully lit water reveals the clipping boundary without texture hiding it.
-    monkeypatch.setattr(
-        wave_mod,
-        "_caustic_edges",
-        lambda *_args: ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), ((float("inf"),) * 4,) * 4),
-    )
+    monkeypatch.setattr(wave_mod, "_phosphor_limits", lambda *_args: _FULLY_LIT)
     rows = wave_mod.render_idle_wave(40, 3, 4, 0.7)
     visible = [re.sub(r"\033\[[0-9;]*m", "", row) for row in rows]
 
     assert [ord(char) - 0x2800 for char in visible[1]] == [0x1B, 0x3F, 0xFF]
     for col, char in enumerate(visible[2]):
-        assert ord(char) - 0x2800 == wave_mod._surface_fill_mask(foreground, 2, col)
+        assert ord(char) - 0x2800 == _water_dots(foreground, 2, col)
 
 
 @pytest.mark.parametrize(("width", "height"), [(38, 9), (78, 14), (118, 26), (300, 60)])
@@ -531,22 +552,22 @@ def test_animated_wave_layers_never_light_the_same_character(
     colored, monkeypatch, width, height
 ) -> None:
     """Moving crossings cannot combine two silhouettes, at any tested terminal size."""
-    sample = wave_mod._surface_water_mask
-    occupied = set()
+    composite = wave_mod._shoreline_cell
+    lit = set()
 
-    def record(surface, edges, row, col, occluder=None):
-        mask = sample(surface, edges, row, col, occluder)
-        if mask:
-            assert (row, col) not in occupied, "two wave silhouettes share one character"
-            occupied.add((row, col))
-        return mask
+    def record(layers, tables, row, col):
+        # Add one layer at a time: any new dots are that layer's own.
+        masks = [composite(layers[:count], tables, row, col)[0] for count in (1, 2, 3)]
+        contributions = [b & ~a for a, b in pairwise((0, *masks))]
+        lit.update(index for index, dots in enumerate(contributions) if dots)
+        assert sum(map(bool, contributions)) <= 1, "two wave silhouettes share one character"
+        return composite(layers, tables, row, col)
 
-    monkeypatch.setattr(wave_mod, "_surface_water_mask", record)
+    monkeypatch.setattr(wave_mod, "_shoreline_cell", record)
     for intensity in (0.0, 0.5, 1.0):
         for phase in (0.0, 26.0, 90.0):
-            occupied.clear()
             wave_mod.render_idle_wave(40, width, height, intensity, phase)
-            assert occupied
+    assert lit == {0, 1, 2}, "every layer should have an outline to check"
 
 
 @pytest.mark.parametrize(("width", "height"), [(1, 1), (10, 3), (40, 60), (300, 60)])
@@ -596,7 +617,8 @@ def test_caustics_deform_smoothly_with_the_accumulated_phase(colored, monkeypatc
         lambda *_args: tuple(surfaces),
     )
     frames = []
-    for phase in (30.0, 31.0, 60.0):
+    # Light in busy water moves in steps of 1.6, so the first two are one step apart.
+    for phase in (30.0, 31.6, 60.0):
         rows = wave_mod.render_idle_wave(40, width, height, 0.8, wave_phase=phase)
         frames.append(re.sub(r"\033\[[0-9;]*m", "", "".join(rows)))
     changes = [
@@ -614,16 +636,13 @@ def test_background_caustics_leave_a_quiet_inset_at_both_edges(colored, monkeypa
         "_idle_wave_surfaces",
         lambda *_args: ([100.0] * 24, [4.0] * 24, [20.0] * 24),
     )
+    limits = wave_mod._phosphor_limits(0.28, 1.0)
+    monkeypatch.setattr(wave_mod, "_phosphor_limits", lambda *_args: limits)
+    monkeypatch.setattr(wave_mod, "_quiet_columns", lambda *_args: 0)
     frames = []
     for distance in (100.0, 0.0):
         monkeypatch.setattr(
-            wave_mod,
-            "_caustic_edges",
-            lambda *_args, d=distance: (
-                (0.0, 0.0, d),
-                (0.0, 0.0, d),
-                wave_mod._phosphor_limits(0.28, 1.0),
-            ),
+            wave_mod, "_caustic_edges", lambda *_args, d=distance: ((0.0, 0.0, d),) * 2
         )
         frames.append(
             [
@@ -674,22 +693,85 @@ def test_shortcuts_through_quiet_water_never_change_a_frame(
             )
 
 
-def test_large_frames_search_for_light_in_a_minority_of_characters(colored, monkeypatch) -> None:
-    """The search is the costliest step, so a big terminal must not repeat it everywhere."""
+def test_shared_light_never_changes_a_frame(colored) -> None:
+    """Frames may skip, repeat, go back, or resize, and still look the same as drawn alone."""
+    light = {}
+    for tick, width, height, intensity in (
+        (40.0, 78, 14, 0.0),
+        (40.4, 78, 14, 0.0),
+        (40.9, 78, 14, 0.7),
+        (41.2, 78, 14, 0.7),
+        (41.2, 60, 20, 0.7),
+        (41.2, 78, 14, 0.0),
+        (40.4, 78, 14, 0.0),
+    ):
+        frame = (tick, width, height, intensity)
+        assert wave_mod.render_idle_wave(*frame, light_cache=light) == wave_mod.render_idle_wave(
+            *frame
+        )
+
+
+@pytest.fixture
+def light_searches(monkeypatch) -> list[None]:
+    """Grows by one each time the renderer searches for the light around a character."""
     search = wave_mod._nearest_sites
-    searches = 0
+    searches = []
 
     def count(*args):
-        nonlocal searches
-        searches += 1
+        searches.append(None)
         return search(*args)
 
     monkeypatch.setattr(wave_mod, "_nearest_sites", count)
+    return searches
+
+
+def test_layers_take_turns_to_refresh_their_light(colored, monkeypatch) -> None:
+    """Refreshing every layer in one frame would make that frame land late."""
+    refreshed = []
+
+    class CountedLight(wave_mod._WaterLight):
+        def __init__(self, width, height, phase, index) -> None:
+            refreshed.append(index)
+            super().__init__(width, height, phase, index)
+
+    monkeypatch.setattr(wave_mod, "_WaterLight", CountedLight)
+    light = {}
+    turns = []
+    for frame in range(7):
+        refreshed.clear()
+        wave_mod.render_idle_wave(40 + frame / 3, 78, 14, light_cache=light)
+        turns.append(list(refreshed))
+    assert turns[0] == [0, 1, 2]
+    assert sorted(turns[1:4]) == sorted(turns[4:7]) == [[0], [1], [2]]
+
+
+def test_large_frames_search_for_light_in_a_minority_of_characters(colored, light_searches) -> None:
+    """The search is the costliest step, so a big terminal must not repeat it everywhere."""
     for intensity in (0.0, 1.0):
-        searches = 0
+        light_searches.clear()
         rows = wave_mod.render_idle_wave(40, 300, 60, intensity)
         water = sum(len(re.sub(r"\033\[[0-9;]*m| ", "", row)) for row in rows)
-        assert 0 < searches < water * 0.5
+        assert 0 < len(light_searches) < water * 0.5
+
+
+@pytest.mark.parametrize("intensity", (0.0, 1.0))
+def test_smoother_motion_needs_few_extra_light_searches(colored, light_searches, intensity) -> None:
+    """Light drifts slowly, so drawing three times as often must not look it up as often."""
+    counts = []
+    for frames_per_tick in (1, 3):
+        light_searches.clear()
+        light = {}
+        frames = {
+            "".join(
+                wave_mod.render_idle_wave(
+                    40 + frame / frames_per_tick, 118, 26, intensity, light_cache=light
+                )
+            )
+            for frame in range(6 * frames_per_tick)
+        }
+        assert len(frames) == 6 * frames_per_tick, "every frame should show some movement"
+        counts.append(len(light_searches))
+    assert counts[1] < counts[0] * 1.4
 
 
 @pytest.mark.parametrize("layer", (0, 1, 2))
@@ -700,11 +782,8 @@ def test_crest_highlight_fades_gently_into_quiet_water(colored, monkeypatch, lay
     # Move the crest past one character. The screen gradient and depth band
     # stay constant, isolating its lighting as it crosses character rows.
     monkeypatch.setattr(wave_mod, "_idle_wave_surfaces", lambda *_args: tuple(surfaces))
-    monkeypatch.setattr(
-        wave_mod,
-        "_caustic_edges",
-        lambda *_args: ((0.0, 0.0, 100.0), (0.0, 0.0, 100.0), ((float("inf"),) * 4,) * 4),
-    )
+    monkeypatch.setattr(wave_mod, "_caustic_edges", lambda *_args: ((0.0, 0.0, 100.0),) * 2)
+    monkeypatch.setattr(wave_mod, "_phosphor_limits", lambda *_args: _FULLY_LIT)
     styles.apply_theme("acai")
     try:
         brightness = []
@@ -836,18 +915,18 @@ def test_idle_wave_depth_colors_are_ordered(colored) -> None:
             for col, color in enumerate(colors):
                 if glyphs[col] == " ":
                     continue
-                if wave_mod._surface_fill_mask(foreground, row_index, col):
+                if _water_dots(foreground, row_index, col):
                     surface_y = (foreground[col * 2] + foreground[col * 2 + 1]) * 0.5
                     depth = row_index * 4 + 2 - surface_y
                     if depth < 1.0:
                         surface_bodies.append(sum(color))
                     elif depth > 0.92 * (height * 4 - surface_y):
                         deep_bodies.append(sum(color))
-                elif wave_mod._surface_fill_mask(middle, row_index, col):
+                elif _water_dots(middle, row_index, col):
                     surface_y = (middle[col * 2] + middle[col * 2 + 1]) * 0.5
                     if row_index * 4 + 2 - surface_y < 1.0:
                         middle_rims.append(sum(color))
-                elif wave_mod._surface_fill_mask(far, row_index, col):
+                elif _water_dots(far, row_index, col):
                     surface_y = (far[col * 2] + far[col * 2 + 1]) * 0.5
                     if row_index * 4 + 2 - surface_y < 1.0:
                         far_rims.append(sum(color))
@@ -941,15 +1020,9 @@ def test_reduced_color_crests_keep_soft_lighting(colored, palette, monkeypatch, 
         "_idle_wave_surfaces",
         lambda *_args: ([100.0] * 20, [100.0] * 20, [7.2, 7.2, 9.2, 9.2] * 5),
     )
-    monkeypatch.setattr(
-        wave_mod,
-        "_caustic_edges",
-        lambda *_args: (
-            (0.0, 0.0, 100.0),
-            (0.0, 0.0, 100.0),
-            wave_mod._phosphor_limits(0.28, 1.0),
-        ),
-    )
+    limits = wave_mod._phosphor_limits(0.28, 1.0)
+    monkeypatch.setattr(wave_mod, "_caustic_edges", lambda *_args: ((0.0, 0.0, 100.0),) * 2)
+    monkeypatch.setattr(wave_mod, "_phosphor_limits", lambda *_args: limits)
     styles.apply_theme(theme)
     try:
         for intensity in (0.0, 0.25, 0.5, 0.75, 1.0):
