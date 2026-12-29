@@ -133,7 +133,8 @@ Search returns source links; page reads extract public HTML/text without logging
 | Web search / Subagents | Harness research, model roles, and delegation limits |
 | Auto-install deps | Off by default; isolated PyPI wheels, including during headless validation |
 | Harness limits | Build/repair time, build requests, output tokens per request, and preview review timeout |
-| TTS voice / format / speed | Provider-specific voices; MP3 or PCM, adjusted where required |
+| TTS voice / format | Provider-specific voices and MP3 or PCM, adjusted where required |
+| TTS speed | Press Space to cycle in 0.05 steps from 0.75 to 1.25, plus 0.5, 1.5, and 2.0. The default is 1.0. |
 | Image settings | Provider defaults, or custom aspect ratio and size |
 
 Gemini tool conversations stay with their initial provider to preserve signed history. Prompt caching and context compaction are handled automatically: older context is summarized above 240,000 estimated tokens, or earlier for smaller windows, while preserving the original request and recent complete tool exchange. Compaction currently uses GPT-5.6 Luna at High effort. See [cache and compaction details](docs/harness.md#prompt-caching-and-context-compaction).
