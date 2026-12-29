@@ -234,7 +234,7 @@ def interactive_config_menu(
         "tara",
         "af_alloy",
     ]
-    TTS_SPEED_CHOICES = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    TTS_SPEED_CHOICES = [0.5, *(pct / 100 for pct in range(75, 126, 5)), 1.5, 2.0]
     IMAGE_ASPECT_RATIO_CHOICES = [
         "1:1",
         "2:3",
