@@ -366,6 +366,7 @@ def main() -> None:
 
         _PROMPT_ROW = 9
         _wave_clock = FrameClock()
+        _wave_light: dict = {}
         _idle_size = shutil.get_terminal_size((80, 24))
         _selecting_mode = not mode_from_cli
 
@@ -393,7 +394,7 @@ def main() -> None:
             _wh = term.lines - _wt
             _ww = term.columns - 2
             if _wh >= 3 and _ww >= 10:
-                _wf = render_idle_wave(_wave_clock.tick, _ww, _wh)
+                _wf = render_idle_wave(_wave_clock.tick, _ww, _wh, light_cache=_wave_light)
                 _buf = [f"\x1b[{_wt + _i};2H{_rs}" for _i, _rs in enumerate(_wf)]
                 # The frame is far bigger than one PTY write, so the terminal
                 # would otherwise repaint mid-stream and stamp its block cursor

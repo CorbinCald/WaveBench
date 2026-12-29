@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from wavebench.tui import styles
+from wavebench.tui.clock import FRAME_SECONDS, TICK_SECONDS
 from wavebench.tui.progress import wave as wave_mod
 
 _COLOR_OR_RESET = re.compile(r"\033\[(?:38;2;(\d+);(\d+);(\d+)|0)m")
@@ -568,6 +569,22 @@ def test_animated_wave_layers_never_light_the_same_character(
         for phase in (0.0, 26.0, 90.0):
             wave_mod.render_idle_wave(40, width, height, intensity, phase)
     assert lit == {0, 1, 2}, "every layer should have an outline to check"
+
+
+def test_crests_glide_about_one_dot_per_frame_across_a_wide_terminal() -> None:
+    """Longer jumps between frames look like stutter, however even the timing is."""
+    width, frames = 226, 40
+    frame_ticks = FRAME_SECONDS / TICK_SECONDS
+
+    def crest(tick: float, near: int, reach: int) -> int:
+        surface = wave_mod._idle_wave_surfaces(tick, width * 2, 50, 0.0, None)[-1]
+        window = range(max(0, near - reach), min(len(surface), near + reach + 1))
+        return min(window, key=surface.__getitem__)
+
+    start = position = crest(40.0, width, 60)
+    for frame in range(1, frames + 1):
+        position = crest(40.0 + frame * frame_ticks, position, 6)
+    assert 0.5 < abs(position - start) / frames < 1.3
 
 
 @pytest.mark.parametrize(("width", "height"), [(1, 1), (10, 3), (40, 60), (300, 60)])

@@ -28,7 +28,7 @@ from itertools import pairwise
 
 import pytest
 
-from wavebench.tui import line_editor
+from wavebench.tui import clock, line_editor
 from wavebench.tui.input import _read_key_timeout, hold_raw
 from wavebench.tui.line_editor import _read_line
 
@@ -196,12 +196,11 @@ def test_editor_restores_text_and_cursor_after_an_idle_screen_redraw(pty_stdin, 
     assert termios.tcgetattr(slave) == before
 
 
-def test_editor_keeps_animating_while_a_key_repeats(pty_stdin, monkeypatch) -> None:
-    """Keys closer together than frames once postponed every frame until typing stopped."""
-    master, slave = pty_stdin
+def _frame_gaps_while_editing(pty_stdin, monkeypatch, arrivals: list[float], draw_seconds: float):
+    """Type at the given times on a fake clock; return the text and the time between frames."""
+    master, _slave = pty_stdin
     now = 0.0
     frames: list[float] = []
-    arrivals = [0.033 * i for i in range(1, 61)]
 
     def select_on_fake_clock(readers, _writers, _errors, timeout):
         nonlocal now
@@ -215,15 +214,32 @@ def test_editor_keeps_animating_while_a_key_repeats(pty_stdin, monkeypatch) -> N
     def draw() -> None:
         nonlocal now
         frames.append(now)
-        now += 0.03
+        now += draw_seconds
 
-    monkeypatch.setattr(line_editor.time, "monotonic", lambda: now)
+    monkeypatch.setattr(clock.time, "monotonic", lambda: now)
     monkeypatch.setattr(line_editor.select, "select", select_on_fake_clock)
 
-    assert _read_line("> ", on_idle=draw) == "x" * 59
-    gaps = [after - before for before, after in pairwise(frames)]
+    text = _read_line("> ", on_idle=draw)
+    return text, [after - before for before, after in pairwise(frames)]
+
+
+def test_editor_keeps_animating_while_a_key_repeats(pty_stdin, monkeypatch) -> None:
+    """Keys closer together than frames once postponed every frame until typing stopped."""
+    arrivals = [0.033 * i for i in range(1, 61)]
+    text, gaps = _frame_gaps_while_editing(pty_stdin, monkeypatch, arrivals, draw_seconds=0.03)
+    assert text == "x" * 59
     assert len(gaps) > 15
     assert max(gaps) < 0.12
+
+
+def test_editor_animates_at_the_shared_frame_rate(pty_stdin, monkeypatch) -> None:
+    """Drawing counts toward each frame, and a key delays one by at most the input gap."""
+    arrivals = [0.31 * i for i in range(1, 11)]
+    seconds, most_delay = arrivals[-1], len(arrivals) * clock.MIN_WAIT_SECONDS
+    text, gaps = _frame_gaps_while_editing(pty_stdin, monkeypatch, arrivals, draw_seconds=0.005)
+    assert text == "x" * 9
+    assert seconds - most_delay <= len(gaps) * clock.FRAME_SECONDS <= seconds
+    assert max(gaps) < clock.FRAME_SECONDS + clock.MIN_WAIT_SECONDS
 
 
 @pytest.mark.parametrize(

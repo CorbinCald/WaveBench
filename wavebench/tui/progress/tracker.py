@@ -150,6 +150,7 @@ class ProgressTracker:
         self._wave_rate_time = 0.0
         self._wave_agg_rate = 0.0
         self._wave_phase = 0.0
+        self._wave_light: dict = {}
         # News-ticker marquee rendered on the summary line — joined text
         # scrolls once right-to-left, then the strip renders empty.
         self._ticker_text: str = ""
@@ -1616,6 +1617,7 @@ class ProgressTracker:
                             remaining,
                             self._wave_intensity,
                             wave_phase=self._wave_phase,
+                            light_cache=self._wave_light,
                         )
                         for wf in wave_frames:
                             buf.append(f"\n {wf}\033[K")
