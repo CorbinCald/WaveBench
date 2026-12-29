@@ -644,6 +644,54 @@ def test_background_caustics_leave_a_quiet_inset_at_both_edges(colored, monkeypa
     assert changed, "the inset should still leave room for caustics inside the layer"
 
 
+def _render_every_character_in_full(monkeypatch, *args) -> list[str]:
+    """Render without shortcuts: a light search and a dot-by-dot check everywhere."""
+    with monkeypatch.context() as patch:
+        patch.setattr(wave_mod, "_quiet_columns", lambda *_args: 0)
+        patch.setattr(
+            wave_mod,
+            "_open_water_rows",
+            lambda surface, _clipping, height: (
+                [height] * (len(surface) // 2),
+                [0] * (len(surface) // 2),
+            ),
+        )
+        return wave_mod.render_idle_wave(*args)
+
+
+@pytest.mark.parametrize("truecolor_output", (True, False))
+@pytest.mark.parametrize(("width", "height"), [(1, 1), (17, 40), (78, 14), (198, 45)])
+def test_shortcuts_through_quiet_water_never_change_a_frame(
+    colored, monkeypatch, width, height, truecolor_output
+) -> None:
+    """Skipped work must be work whose result was already known, to the last dot."""
+    monkeypatch.setattr(styles, "TRUECOLOR", truecolor_output)
+    for intensity in (0.0, 0.6, 1.0):
+        for tick in (0, 41.5, 9000.25):
+            frame = (tick, width, height, intensity)
+            assert wave_mod.render_idle_wave(*frame) == _render_every_character_in_full(
+                monkeypatch, *frame
+            )
+
+
+def test_large_frames_search_for_light_in_a_minority_of_characters(colored, monkeypatch) -> None:
+    """The search is the costliest step, so a big terminal must not repeat it everywhere."""
+    search = wave_mod._nearest_sites
+    searches = 0
+
+    def count(*args):
+        nonlocal searches
+        searches += 1
+        return search(*args)
+
+    monkeypatch.setattr(wave_mod, "_nearest_sites", count)
+    for intensity in (0.0, 1.0):
+        searches = 0
+        rows = wave_mod.render_idle_wave(40, 300, 60, intensity)
+        water = sum(len(re.sub(r"\033\[[0-9;]*m| ", "", row)) for row in rows)
+        assert 0 < searches < water * 0.5
+
+
 @pytest.mark.parametrize("layer", (0, 1, 2))
 def test_crest_highlight_fades_gently_into_quiet_water(colored, monkeypatch, layer) -> None:
     """Moving down from a crest gives a small gradient, without a bright cutoff."""
@@ -789,16 +837,11 @@ def test_idle_wave_depth_colors_are_ordered(colored) -> None:
                 if glyphs[col] == " ":
                     continue
                 if wave_mod._surface_fill_mask(foreground, row_index, col):
-                    band = wave_mod._surface_depth_band(
-                        foreground,
-                        row_index,
-                        col,
-                        height * 4,
-                    )
                     surface_y = (foreground[col * 2] + foreground[col * 2 + 1]) * 0.5
-                    if row_index * 4 + 2 - surface_y < 1.0:
+                    depth = row_index * 4 + 2 - surface_y
+                    if depth < 1.0:
                         surface_bodies.append(sum(color))
-                    elif band == wave_mod._DEPTH_BANDS - 1:
+                    elif depth > 0.92 * (height * 4 - surface_y):
                         deep_bodies.append(sum(color))
                 elif wave_mod._surface_fill_mask(middle, row_index, col):
                     surface_y = (middle[col * 2] + middle[col * 2 + 1]) * 0.5
@@ -964,7 +1007,7 @@ def test_reduced_color_rows_never_go_dark(colored, palette) -> None:
 
 def test_reduced_color_costs_no_more_output_than_truecolor(colored) -> None:
     """The idle menu reads keys and draws frames on one thread (``__main__``
-    polls with a 70ms timeout, then paints), so a frame the terminal cannot
+    polls until the next frame is due, then paints), so a frame the terminal cannot
     drain blocks the write — and while it blocks, nothing reads the keyboard.
 
     Color changes are what cost bytes: a run of one color is nearly free, while

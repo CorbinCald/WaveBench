@@ -19,14 +19,16 @@ so a wave never changes hue mid-gradient. Two things break that if reintroduced
 — adding equal amounts to R/G/B (washes toward white/grey) and keying color off
 the quantised height *level* (bands adjacent cells instead of blending them).
 
-No state, no I/O — just functions that map (tick, width, height, intensity)
-to strings. The module is consumed by ``tracker`` (for live rendering) and
+No I/O, and no state kept between frames — just functions that map (tick, width,
+height, intensity) to strings. The module is consumed by ``tracker`` (for live rendering) and
 directly by ``__main__`` (for the idle-menu background).
 """
 
 from __future__ import annotations
 
 import math
+from bisect import bisect_left
+from itertools import pairwise
 
 from wavebench.tui import styles as _styles
 from wavebench.tui.styles import (
@@ -373,6 +375,7 @@ _BRAILLE_DOT_BITS = (
     (0x04, 0x20),
     (0x40, 0x80),
 )
+_BRAILLE_GLYPHS = tuple(chr(0x2800 + mask) for mask in range(256))
 _BRAILLE_FILL_MASKS = (
     (0x47, 0x46, 0x44, 0x40, 0x00),
     (0xB8, 0xB0, 0xA0, 0x80, 0x00),
@@ -430,36 +433,25 @@ def _wave_clearance_surface(surface: list[float]) -> list[float]:
     return [y - clearance for y in surface]
 
 
-def _surface_depth_band(
-    surface: list[float],
-    row: int,
-    col: int,
-    total_height: int,
-    occluding_surface: list[float] | None = None,
-    bands: int = _DEPTH_BANDS,
-) -> int:
-    """Map one water cell to a lightness band below its local surface."""
-    surface_y = (surface[col * 2] + surface[col * 2 + 1]) * 0.5
-    cell_midpoint = row * 4 + 1.5
-    depth = max(0.0, cell_midpoint - surface_y)
-    bottom = (
-        total_height
-        if occluding_surface is None
-        else min(total_height, (occluding_surface[col * 2] + occluding_surface[col * 2 + 1]) * 0.5)
-    )
-    water_column = max(bottom - surface_y, 4.0)
-    depth_t = min(1.0, depth / water_column)
-    # Smoothstep holds a soft highlight near the surface and avoids crowding
-    # most of the available colors into the shallowest cells.
-    depth_t = depth_t * depth_t * (3.0 - 2.0 * depth_t)
-    return min(bands - 1, round(depth_t * (bands - 1)))
-
-
 _PhosphorLimits = tuple[tuple[float, ...], ...]
-_CausticSite = tuple[float, float, _PhosphorLimits]
+# Position in tile units, and the ambient light of the facet around it.
+_CausticSite = tuple[float, float, float]
 _CausticEdge = tuple[float, float, float]
+# Always-lit dots, then (dot, limit, x, y) for each that a highlight can light.
+_FacetTexture = tuple[int, tuple[tuple[int, float, float, float], ...]]
+# The three closest sites, then their squared distances.
+_NearestSites = tuple[_CausticSite, _CausticSite, _CausticSite, float, float, float]
+# Visit likely winners first, so the search rejects the rest with one comparison.
+_NEAREST_FIRST = ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1))
 # Keep the light falloff one dot wide, even as the facets grow with the terminal.
 _CAUSTIC_FALLOFF_DOTS = 1.0
+# A highlight lights dots within its falloff, and a character's outermost dots
+# sit half a column and one and a half rows from its center.
+_CAUSTIC_REACH_DOTS = _CAUSTIC_FALLOFF_DOTS + math.hypot(0.5, 1.5) + 1e-6
+# Samples sway off the character grid by this much, along sines this steep.
+_FIELD_SWAY = 0.10
+_FIELD_SLOPE = _FIELD_SWAY * 3.1
+_FIELD_STRETCH = math.hypot(1.0, _FIELD_SLOPE)
 # Low-contrast shades let refracted light blend into the surrounding water.
 _CAUSTIC_LIGHTING = (0.62, 0.67, 0.72, 0.77, 0.82)
 _LAYER_LIGHTING = (
@@ -475,22 +467,31 @@ _LAYER_SHADES = tuple(
     (*levels, *(levels[0] + _CREST_LIGHTING_GAIN * step / 3 for step in range(1, 4)))
     for levels in _LAYER_LIGHTING
 )
+# Shade indices from dark to bright, and the levels halfway between neighbors.
+_SHADE_ORDER = tuple(
+    tuple(sorted(range(len(shades)), key=shades.__getitem__)) for shades in _LAYER_SHADES
+)
+_SHADE_MIDPOINTS = tuple(
+    tuple((shades[a] + shades[b]) / 2 for a, b in pairwise(order))
+    for shades, order in zip(_LAYER_SHADES, _SHADE_ORDER, strict=True)
+)
 # Reuse a color run when its RGB channels are within 4/255 of the next shade.
 # This keeps the fine gradient affordable without discarding visible contrast.
 _COLOR_RUN_TOLERANCE = 4
-_WaterShade = tuple[str, tuple[int, int, int]]
+# Color escape, its RGB value, and how far a run may drift from it.
+_WaterShade = tuple[str, tuple[int, int, int], int]
 
 
-def _water_lighting_codes(
-    color: tuple[int, int, int], shade: float, lights: tuple[float, ...]
-) -> tuple[_WaterShade, ...]:
-    """Build the fine lighting shades for a truecolor water depth band."""
-    colors = tuple(_scale_color(color, shade * light) for light in lights)
-    return tuple((_color_code(entry), entry) for entry in colors)
+def _water_shade(color: tuple[int, int, int], shade: float) -> _WaterShade:
+    """Build one truecolor water shade and the color drift a run may hide."""
+    rgb = _scale_color(color, shade)
+    # Dim water needs finer color changes to retain its faint caustics.
+    tolerance = min(_COLOR_RUN_TOLERANCE, 1) if max(rgb) < 64 else _COLOR_RUN_TOLERANCE
+    return _color_code(rgb), rgb, tolerance
 
 
 def _caustic_grid(
-    width: int, height: int, phase: float, layer_index: int = 0
+    width: int, height: int, phase: float, layer_index: int = 0, top: float = 0.0
 ) -> tuple[float, int, list[tuple[_CausticSite, ...]]]:
     """Build an undulating Voronoi tessellation in braille-dot coordinates.
 
@@ -498,39 +499,89 @@ def _caustic_grid(
     network of caustics on a pool floor. Sites move continuously in two axes;
     their slow deformation is driven by the same accumulated phase as the
     surface. Cache each tile's neighbors once, outside the rendering loop.
+    Tiles wholly above *top*, the layer's highest crest, are left empty.
     """
     # Distant facets look smaller and catch less light. Lower dot coverage
     # keeps the layers distinct even when a 256-color terminal maps their
     # brightness to the same palette entry. The nearest material is unchanged.
     cell_size = max(8.0, width / 10.0 * (1.0 - 0.14 * layer_index))
     ambient = 0.28 - 0.04 * layer_index
-    caustic_gain = 0.40 - 0.08 * layer_index
     columns = math.ceil(width / cell_size) + 1
     rows = math.ceil(height / cell_size) + 1
     time = phase * 0.026
+    # A character's center can sit just above the crest that passes through it.
+    first_row = max(0, min(rows, math.floor((top - 2.0) / cell_size - _FIELD_SWAY)))
     sites: dict[tuple[int, int], _CausticSite] = {}
-    for y in range(-1, rows + 1):
+    for y in range(first_row - 1, rows + 1):
         for x in range(-1, columns + 1):
             seed = x * 127.1 + y * 311.7
             sites[x, y] = (
                 x + 0.5 + 0.34 * math.sin(seed + time),
                 y + 0.5 + 0.34 * math.sin(seed * 1.37 - time * 0.83),
-                _phosphor_limits(
-                    ambient + 0.04 * math.sin(seed * 0.7 + time * 0.4),
-                    _CAUSTIC_FALLOFF_DOTS / cell_size,
-                    caustic_gain,
-                ),
+                ambient + 0.04 * math.sin(seed * 0.7 + time * 0.4),
             )
-    neighbors = [
-        tuple(sites[x + dx, y + dy] for dy in (-1, 0, 1) for dx in (-1, 0, 1))
-        for y in range(rows)
+    neighbors: list[tuple[_CausticSite, ...]] = [()] * (first_row * columns)
+    neighbors.extend(
+        tuple(sites[x + dx, y + dy] for dx, dy in _NEAREST_FIRST)
+        for y in range(first_row, rows)
         for x in range(columns)
-    ]
+    )
     return 1.0 / cell_size, columns, neighbors
 
 
+def _nearest_sites(sites: tuple[_CausticSite, ...], x: float, y: float) -> _NearestSites:
+    """Return the three closest sites and their squared distances, nearest first."""
+    first = second = third = sites[0]
+    d1 = d2 = d3 = math.inf
+    for site in sites:
+        dx = x - site[0]
+        dy = y - site[1]
+        distance = dx * dx + dy * dy
+        if distance < d3:
+            if distance < d1:
+                first, second, third = site, first, second
+                d1, d2, d3 = distance, d1, d2
+            elif distance < d2:
+                second, third = site, second
+                d2, d3 = distance, d2
+            else:
+                third, d3 = site, distance
+    return first, second, third, d1, d2, d3
+
+
+def _quiet_columns(nearest: _NearestSites, x: float, y: float, scale: float) -> int:
+    """Count the characters, from this one rightward, that no highlight can reach.
+
+    Every one of them has this facet's ambient texture, so none needs its own
+    search. The nearest boundary is followed exactly: it only matters while the
+    row runs toward it. The rest are at least half the difference between the
+    first and third site distances away, and moving the sample shrinks that by
+    at most the distance moved.
+    """
+    first, second, _third, d1, d2, d3 = nearest
+    slack = (math.sqrt(d3) - math.sqrt(d1)) * 0.5 - _CAUSTIC_REACH_DOTS * scale
+    if slack <= 0:
+        return 0
+    dx, dy = first[0] - second[0], first[1] - second[1]
+    length = math.hypot(dx, dy)
+    dx /= length
+    dy = abs(dy) / length
+    # The dots of a character spread further vertically than horizontally.
+    reach = (_CAUSTIC_FALLOFF_DOTS + 0.5 * abs(dx) + 1.5 * dy + 1e-6) * scale
+    room = (d2 - d1) / (2 * length) - reach
+    if room <= 0:
+        return 0
+    # Stop at the tile's edge too: the next tile searches different sites.
+    tile_y = y % 1.0
+    travel = min(slack / _FIELD_STRETCH, 1.0 - x % 1.0, min(tile_y, 1.0 - tile_y) / _FIELD_SLOPE)
+    approach = dy * _FIELD_SLOPE - dx
+    if approach > 0:
+        travel = min(travel, room / approach)
+    return 1 + int(travel / (2 * scale) - 1e-9)
+
+
 def _caustic_edges(
-    sites: tuple[_CausticSite, ...], x: float, y: float, scale: float
+    nearest: _NearestSites, limits: _PhosphorLimits, scale: float
 ) -> tuple[_CausticEdge, _CausticEdge, _PhosphorLimits]:
     """Find the two closest cell boundaries and their per-dot distance steps.
 
@@ -538,26 +589,15 @@ def _caustic_edges(
     per character lets all eight dots share the expensive neighbor search,
     while still sampling thin highlights at the terminal's full resolution.
     """
-    first = second = third = sites[0]
-    d1 = d2 = d3 = math.inf
-    for site in sites:
-        dx, dy = x - site[0], y - site[1]
-        distance = dx * dx + dy * dy
-        if distance < d1:
-            first, second, third = site, first, second
-            d1, d2, d3 = distance, d1, d2
-        elif distance < d2:
-            second, third = site, second
-            d2, d3 = distance, d2
-        elif distance < d3:
-            third, d3 = site, distance
-
-    edges: list[_CausticEdge] = []
-    for neighbor, distance in ((second, d2), (third, d3)):
-        dx, dy = first[0] - neighbor[0], first[1] - neighbor[1]
-        length = math.hypot(dx, dy)
-        edges.append((dx * scale / length, dy * scale / length, (distance - d1) / (2 * length)))
-    return edges[0], edges[1], first[2]
+    first, second, third, d1, d2, d3 = nearest
+    ax, ay = first[0] - second[0], first[1] - second[1]
+    bx, by = first[0] - third[0], first[1] - third[1]
+    a, b = math.hypot(ax, ay), math.hypot(bx, by)
+    return (
+        (ax * scale / a, ay * scale / a, (d2 - d1) / (2 * a)),
+        (bx * scale / b, by * scale / b, (d3 - d1) / (2 * b)),
+        limits,
+    )
 
 
 # Ordered phosphor coverage. The texture stays anchored to the screen, while
@@ -590,6 +630,28 @@ def _phosphor_limits(ambient: float, falloff: float, caustic_gain: float = 0.40)
     return tuple(limits)
 
 
+def _facet_textures(limits: _PhosphorLimits) -> tuple[_FacetTexture, _FacetTexture]:
+    """Split one facet's dots, for even and odd characters, by how they light up.
+
+    Some dots are ambient water and always lit; others need a highlight within
+    their limit. The rest can never light, so open water need not test them.
+    """
+    textures: list[_FacetTexture] = []
+    for column in (0, 2):
+        ambient = 0
+        focused: list[tuple[int, float, float, float]] = []
+        for subcol in range(2):
+            for subrow in range(4):
+                limit = limits[subrow][column + subcol]
+                if limit == math.inf:
+                    ambient |= _BRAILLE_DOT_BITS[subrow][subcol]
+                elif limit > 0:
+                    bit = _BRAILLE_DOT_BITS[subrow][subcol]
+                    focused.append((bit, limit, subcol - 0.5, subrow - 1.5))
+        textures.append((ambient, tuple(focused)))
+    return textures[0], textures[1]
+
+
 def _surface_water_mask(
     surface: list[float],
     edges: tuple[_CausticEdge, _CausticEdge, _PhosphorLimits],
@@ -600,36 +662,197 @@ def _surface_water_mask(
     """Sample a solid surface rim, caustic highlights, and fine CRT scanlines."""
     (ax, ay, a), (bx, by, b), limits = edges
     mask = 0
-    for subcol in range(2):
+    top = row * 4 + 0.5
+    near_y = math.inf
+    for subcol in (0, 1):
         index = col * 2 + subcol
         surface_y = surface[index]
-        near_y = math.inf if occluding_surface is None else occluding_surface[index]
+        # Preserve quiet water around both silhouettes. Ambient phosphor
+        # remains, but focused caustics stay inside the visible layer.
+        focus_start = surface_y
+        focus_end = math.inf
+        if occluding_surface is not None:
+            near_y = occluding_surface[index]
+            focus_start += _SURFACE_RIM_DOTS + _BACKGROUND_EFFECT_PADDING
+            focus_end = near_y - _BACKGROUND_EFFECT_PADDING
+        if top + 3 < surface_y or top >= near_y:
+            continue
         edge_a = a + ax * (subcol - 0.5) - ay * 1.5
         edge_b = b + bx * (subcol - 0.5) - by * 1.5
-        for subrow in range(4):
-            depth = row * 4 + subrow + 0.5 - surface_y
-            limit = limits[subrow][index % 4]
-            lit = abs(edge_a) < limit or abs(edge_b) < limit
+        for subrow in (0, 1, 2, 3):
+            y = top + subrow
+            if y >= near_y:
+                break
+            if y >= surface_y:
+                limit = limits[subrow][index % 4]
+                if (
+                    y - surface_y < _SURFACE_RIM_DOTS
+                    or limit == math.inf
+                    or (
+                        focus_start <= y <= focus_end
+                        and (-limit < edge_a < limit or -limit < edge_b < limit)
+                    )
+                ):
+                    mask |= _BRAILLE_DOT_BITS[subrow][subcol]
             edge_a += ay
             edge_b += by
-            if depth < 0 or row * 4 + subrow + 0.5 >= near_y:
-                continue
-            if depth < _SURFACE_RIM_DOTS:
-                mask |= _BRAILLE_DOT_BITS[subrow][subcol]
-                continue
-            # Preserve quiet water around both silhouettes. Ambient phosphor
-            # remains, but focused caustics stay inside the visible layer.
-            inset = occluding_surface is None or (
-                depth >= _SURFACE_RIM_DOTS + _BACKGROUND_EFFECT_PADDING
-                and near_y - (row * 4 + subrow + 0.5) >= _BACKGROUND_EFFECT_PADDING
-            )
-            if lit and (inset or math.isinf(limit)):
-                mask |= _BRAILLE_DOT_BITS[subrow][subcol]
     return mask
 
 
+def _open_water_rows(
+    surface: list[float], clipping_surface: list[float] | None, height: int
+) -> tuple[list[int], list[int]]:
+    """Find, per character column, the rows no silhouette touches: [start, end).
+
+    Every dot there belongs to this layer, clear of its rim and of the padding
+    around a nearer wave. The tiny margins send borderline characters to the
+    shoreline, where each dot is checked individually.
+    """
+    inset = _SURFACE_RIM_DOTS
+    if clipping_surface is not None:
+        inset += _BACKGROUND_EFFECT_PADDING
+    starts = [
+        math.ceil((max(ys) + inset - 0.5 + 1e-6) / 4)
+        for ys in zip(surface[::2], surface[1::2], strict=True)
+    ]
+    if clipping_surface is None:
+        return starts, [height] * len(starts)
+    ends = [
+        math.floor((min(ys) - _BACKGROUND_EFFECT_PADDING + 0.5 - 1e-6) / 4)
+        for ys in zip(clipping_surface[::2], clipping_surface[1::2], strict=True)
+    ]
+    return starts, ends
+
+
+def _character_heights(surface: list[float]) -> list[float]:
+    """Average each character's two dot columns."""
+    return [(a + b) * 0.5 for a, b in zip(surface[::2], surface[1::2], strict=True)]
+
+
+class _WaterLayer:
+    """One wave of a single frame: its outline, moving light, and shades.
+
+    Rows are drawn left to right: :meth:`start_row`, then :meth:`sample` each
+    time the drawing passes ``sampled_until``.
+    """
+
+    def __init__(
+        self,
+        index: int,
+        surface: list[float],
+        occluder: list[float] | None,
+        clipping: list[float] | None,
+        brightness: float,
+        phase: float,
+        height: int,
+    ) -> None:
+        width = len(surface) // 2
+        self.index = index
+        self.surface = surface
+        self.clipping = clipping
+        self.brightness = brightness
+        self.phase = phase
+        self.shades = _LAYER_SHADES[index]
+        self.shade_order = _SHADE_ORDER[index]
+        self.shade_midpoints = _SHADE_MIDPOINTS[index]
+        self.lighting_steps = len(_LAYER_LIGHTING[index]) - 1
+        # Distant water uses a shorter ramp across its visible depth. Coarser
+        # bands keep narrow strips economical to send over a PTY.
+        self.bands = _DEPTH_BANDS if occluder is None else 3
+        self.deep_shade = _DEEP_SHADE if occluder is None else 0.60
+
+        self.surface_ys = _character_heights(surface)
+        self.occluder_ys = None if occluder is None else _character_heights(occluder)
+        # Depth shading spans the water visible between this surface and the next.
+        self.water_depths = [
+            max(min(height * 4, floor) - surface_y, 4.0)
+            for floor, surface_y in zip(
+                self.occluder_ys or [math.inf] * width, self.surface_ys, strict=True
+            )
+        ]
+        self.wet_rows = [
+            math.ceil((min(ys) - 3.5) / 4) for ys in zip(surface[::2], surface[1::2], strict=True)
+        ]
+        self.open_starts, self.open_ends = _open_water_rows(surface, clipping, height)
+
+        self.scale, self.tile_columns, self.tiles = _caustic_grid(
+            width * 2, height * 4, phase, index, min(surface)
+        )
+        self.xs = [(col * 2 + 1) * self.scale for col in range(width)]
+        self.y_offsets = [_FIELD_SWAY * math.sin(x * 3.1 - phase * 0.018) for x in self.xs]
+        # Ambient light alone decides a facet's texture within one layer.
+        self.facets: dict[float, tuple[_PhosphorLimits, _FacetTexture, _FacetTexture]] = {}
+
+    def start_row(self, row: int) -> None:
+        """Move the light samples to *row* and forget the previous row's shades."""
+        self.y = (row * 4 + 2) * self.scale
+        self.x_offset = _FIELD_SWAY * math.sin(self.y * 3.7 + self.phase * 0.013)
+        self.sampled_until = 0
+        # Shades by depth band and lighting level, built only when a row uses them.
+        self.codes: list[list[_WaterShade | None]] = [
+            [None] * len(self.shades) for _ in range(self.bands)
+        ]
+
+    def sample(self, col: int) -> None:
+        """Look up the light at *col*, and how far along the row it stays valid."""
+        x = self.xs[col] + self.x_offset
+        y = self.y + self.y_offsets[col]
+        self.nearest = _nearest_sites(self.tiles[int(y) * self.tile_columns + int(x)], x, y)
+        quiet = _quiet_columns(self.nearest, x, y, self.scale)
+        self.quiet = quiet > 0
+        self.sampled_until = col + (quiet or 1)
+        self.edges = None
+        ambient = self.nearest[0][2]
+        facet = self.facets.get(ambient)
+        if facet is None:
+            limits = _phosphor_limits(
+                ambient, _CAUSTIC_FALLOFF_DOTS * self.scale, 0.40 - 0.08 * self.index
+            )
+            facet = self.facets[ambient] = (limits, *_facet_textures(limits))
+        self.facet = facet
+
+    def trace_edges(self) -> tuple[_CausticEdge, _CausticEdge, _PhosphorLimits]:
+        """Work out the current sample's highlights, which quiet water never needs."""
+        self.edges = _caustic_edges(self.nearest, self.facet[0], self.scale)
+        return self.edges
+
+
+def _shoreline_cell(
+    layers: tuple[_WaterLayer, ...], row: int, col: int
+) -> tuple[int, _WaterLayer | None]:
+    """Composite a character that a silhouette passes through or close to.
+
+    Returns its dots and the nearest layer that lit any of them.
+    """
+    mask = covered = 0
+    owner = None
+    top = row * 4 + 0.5
+    for layer in layers:
+        if row < layer.wet_rows[col]:
+            continue
+        fill = _surface_fill_mask(layer.surface, row, col)
+        exposed = fill & ~covered
+        covered |= fill
+        clipping = layer.clipping
+        if exposed and (clipping is None or top < clipping[col * 2] or top < clipping[col * 2 + 1]):
+            if col >= layer.sampled_until:
+                layer.sample(col)
+            visible = exposed & _surface_water_mask(
+                layer.surface, layer.edges or layer.trace_edges(), row, col, clipping
+            )
+            mask |= visible
+            if visible and owner is None:
+                owner = layer
+        # Stop only once water covers every dot. Stopping at the first
+        # partial crest erased the exposed rear water above it, leaving
+        # rectangular gaps along overlaps. Texture holes still occlude.
+        if covered == 0xFF:
+            break
+    return mask, owner
+
+
 def render_idle_wave(
-    tick: int, width: int, height: int, intensity: float = 0.0, wave_phase: float | None = None
+    tick: float, width: int, height: int, intensity: float = 0.0, wave_phase: float | None = None
 ) -> list[str]:
     """Render rolling water with a caustic tessellation and subtle CRT texture.
 
@@ -638,6 +861,10 @@ def render_idle_wave(
     Each layer carries its own moving material. A narrow, contour-following
     clearance clips rear water before it reaches a nearer wave's characters,
     so separate silhouettes and colors never get combined into one glyph.
+
+    Drawing shares a thread with the keyboard, so cost matters. Sky is blank,
+    open water reuses one light sample along each quiet stretch, and only the
+    characters along a silhouette are composited dot by dot.
     """
     if _NO_COLOR or height <= 0 or width <= 0:
         return [" " * width] * max(height, 0)
@@ -647,21 +874,8 @@ def render_idle_wave(
         tick, width * 2, height, intensity, wave_phase
     )
     phase = tick * _wave_phase_step(intensity) if wave_phase is None else wave_phase
-    far_occluding_surface = [
-        min(middle_y, foreground_y)
-        for middle_y, foreground_y in zip(
-            middle_surface,
-            foreground_surface,
-            strict=True,
-        )
-    ]
     foreground_clearance = _wave_clearance_surface(foreground_surface)
     middle_clearance = _wave_clearance_surface(middle_surface)
-    clipping_surfaces = (
-        None,
-        foreground_clearance,
-        [min(a, b) for a, b in zip(middle_clearance, foreground_clearance, strict=True)],
-    )
 
     # Idle water is visible enough to carry the screen; generation lifts it
     # steadily to the theme's brightest shade without changing hue.
@@ -672,153 +886,164 @@ def render_idle_wave(
     else:
         active_color = _blend_color(middle, high, (color_t - 0.5) * 2.0)
 
+    foreground = _WaterLayer(0, foreground_surface, None, None, 1.0, phase, height)
     # Distant water lifts slightly as the ocean gains energy, but never past
     # the layer in front of it.
-    far_depth = _FAR_DEPTH + 0.06 * intensity
-    middle_depth = _MIDDLE_DEPTH + 0.04 * intensity
-    # Front to back: surface, occluder, brightness, material phase.
-    layers = (
-        (foreground_surface, None, 1.0, phase),
-        (middle_surface, foreground_surface, middle_depth, phase * 0.71 + 17.0),
-        (far_surface, far_occluding_surface, far_depth, phase * 0.44 + 31.0),
+    midwater = _WaterLayer(
+        1,
+        middle_surface,
+        foreground_surface,
+        foreground_clearance,
+        _MIDDLE_DEPTH + 0.04 * intensity,
+        phase * 0.71 + 17.0,
+        height,
     )
+    distance = _WaterLayer(
+        2,
+        far_surface,
+        [min(ys) for ys in zip(middle_surface, foreground_surface, strict=True)],
+        [min(ys) for ys in zip(middle_clearance, foreground_clearance, strict=True)],
+        _FAR_DEPTH + 0.06 * intensity,
+        phase * 0.44 + 31.0,
+        height,
+    )
+    layers = (foreground, midwater, distance)  # Front to back.
     # The sparse 256-color palette turns a depth fade into a hard horizontal
     # cutoff (e.g. red 135 to red 95). Hold one body shade across each layer;
     # its moving phosphor texture still supplies caustics and depth cues.
     palette_codes = (
         tuple(
-            _color_code(_scale_color(active_color, depth * _LAYER_LIGHTING[index][0]))
-            for index, (_surface, _occluder, depth, _phase) in enumerate(layers)
+            _color_code(_scale_color(active_color, layer.brightness * layer.shades[0]))
+            for layer in layers
         )
         if not _styles.TRUECOLOR
         else ()
     )
-    fields = []
-    for layer_index, (_surface, _occluder, _depth, material_phase) in enumerate(layers):
-        scale, columns, neighbors = _caustic_grid(
-            width * 2, height * 4, material_phase, layer_index
-        )
-        xs = [(col * 2 + 1) * scale for col in range(width)]
-        y_offsets = [0.10 * math.sin(x * 3.1 - material_phase * 0.018) for x in xs]
-        fields.append((scale, columns, neighbors, xs, y_offsets))
 
     # Empty sky still has to be cleared, but needs no material or contour work.
     # Skipping its samples keeps large-terminal input responsive.
-    top = min(min(far_surface), min(middle_surface), min(foreground_surface))
-    first_row = max(0, min(height, math.floor(top) // 4))
+    sky_rows = [min(rows) for rows in zip(*(layer.wet_rows for layer in layers), strict=True)]
+    first_row = max(0, min(height, min(sky_rows)))
+    open_starts = foreground.open_starts
+    middle_starts, middle_ends = midwater.open_starts, midwater.open_ends
+    far_starts, far_ends = distance.open_starts, distance.open_ends
     rows: list[str] = [" " * width] * first_row
     for row in range(first_row, height):
-        screen_depth = (row + 0.5) / height
-        screen_shade = 1.0 - _SCREEN_DEPTH_FALLOFF * screen_depth
-        # Only build shades for visible layers and depth bands in this row.
-        depth_codes: dict[tuple[int, int], tuple[_WaterShade, ...]] = {}
+        screen_shade = 1.0 - _SCREEN_DEPTH_FALLOFF * ((row + 0.5) / height)
+        for layer in layers:
+            layer.start_row(row)
+        cell_center = row * 4 + 2
         parts: list[str] = []
+        append = parts.append
         current_color: str | None = None
         current_rgb: tuple[int, int, int] | None = None
-        caustic_ys = [(row * 4 + 2) * field[0] for field in fields]
-        caustic_x_offsets = [
-            0.10 * math.sin(y * 3.7 + layer[3] * 0.013)
-            for y, layer in zip(caustic_ys, layers, strict=True)
-        ]
+        previous: _WaterShade | None = None
 
-        for col in range(width):
-            mask = covered = 0
-            color_layer = None
-            for layer_index, (surface, occluder, layer_depth, _phase) in enumerate(layers):
-                fill = _surface_fill_mask(surface, row, col)
-                exposed = fill & ~covered
-                covered |= fill
-                if exposed:
-                    scale, columns, caustic_neighbors, xs, y_offsets = fields[layer_index]
-                    cx = xs[col] + caustic_x_offsets[layer_index]
-                    cy = caustic_ys[layer_index] + y_offsets[col]
-                    neighbors = caustic_neighbors[int(cy) * columns + int(cx)]
-                    edges = _caustic_edges(neighbors, cx, cy, scale)
-                    visible = (
-                        _surface_water_mask(
-                            surface, edges, row, col, clipping_surfaces[layer_index]
-                        )
-                        & exposed
-                    )
-                    mask |= visible
-                    if visible and color_layer is None:
-                        color_layer = layer_index, surface, occluder, layer_depth, edges, scale
-                # Stop only once water covers every dot. Stopping at the first
-                # partial crest erased the exposed rear water above it, leaving
-                # rectangular gaps along overlaps. Texture holes still occlude.
-                if covered == 0xFF:
-                    break
-            if color_layer is None:
-                parts.append(" ")
+        for col, sky_row in enumerate(sky_rows):
+            if row < sky_row:
+                append(" ")
                 continue
+            if row >= open_starts[col]:
+                layer = foreground
+            elif middle_starts[col] <= row < middle_ends[col]:
+                layer = midwater
+            elif far_starts[col] <= row < far_ends[col]:
+                layer = distance
+            else:
+                layer = None
 
-            layer_index, surface, occluder, layer_depth, edges, scale = color_layer
+            quiet = False
+            if layer is None:
+                mask, layer = _shoreline_cell(layers, row, col)
+                if layer is None:
+                    append(" ")
+                    continue
+            else:
+                if col >= layer.sampled_until:
+                    layer.sample(col)
+                mask, focused = layer.facet[1 + col % 2]
+                quiet = layer.quiet
+                if not quiet:
+                    (ax, ay, a), (bx, by, b), _ = layer.edges or layer.trace_edges()
+                    for bit, limit, dx, dy in focused:
+                        if (
+                            -limit < a + ax * dx + ay * dy < limit
+                            or -limit < b + bx * dx + by * dy < limit
+                        ):
+                            mask |= bit
+
             if palette_codes:
-                color = palette_codes[layer_index]
+                color = palette_codes[layer.index]
                 if color != current_color:
-                    parts.append(color)
+                    append(color)
                     current_color = color
-                parts.append(chr(0x2800 + mask))
+                append(_BRAILLE_GLYPHS[mask])
                 continue
 
-            # Distant water uses a shorter ramp across its visible depth.
-            # Coarser bands keep narrow strips economical to send over a PTY.
-            bands = _DEPTH_BANDS if occluder is None else 3
-            lighting_levels = _LAYER_LIGHTING[layer_index]
-            shade_levels = _LAYER_SHADES[layer_index]
-            depth_band = _surface_depth_band(surface, row, col, height * 4, occluder, bands)
-            codes = depth_codes.get((layer_index, depth_band))
-            if codes is None:
-                deep_shade = _DEEP_SHADE if occluder is None else 0.60
-                shade = (
-                    (_SURFACE_SHADE + (deep_shade - _SURFACE_SHADE) * depth_band / (bands - 1))
-                    * screen_shade
-                    * layer_depth
-                )
-                codes = _water_lighting_codes(active_color, shade, shade_levels)
-                depth_codes[layer_index, depth_band] = codes
+            surface_y = layer.surface_ys[col]
+            depth_t = (cell_center - 0.5 - surface_y) / layer.water_depths[col]
+            if depth_t <= 0.0:
+                depth_band = 0
+            elif depth_t >= 1.0:
+                depth_band = layer.bands - 1
+            else:
+                depth_band = round(depth_t * depth_t * (3.0 - 2.0 * depth_t) * (layer.bands - 1))
 
-            surface_y = (surface[col * 2] + surface[col * 2 + 1]) * 0.5
-            cell_depth = row * 4 + 2 - surface_y
-            light = max(
-                0.0, 1.0 - min(edges[0][2], edges[1][2]) / (1.5 * _CAUSTIC_FALLOFF_DOTS * scale)
-            )
-            light = light * light * (3.0 - 2.0 * light)
-            if occluder is not None:
-                clearance = (occluder[col * 2] + occluder[col * 2 + 1]) * 0.5 - (row * 4 + 2)
-                light *= max(
-                    0.0,
-                    min(
-                        1.0,
-                        (cell_depth - _SURFACE_RIM_DOTS) / _BACKGROUND_EFFECT_PADDING,
-                        clearance / _BACKGROUND_EFFECT_PADDING,
-                    ),
+            lighting_band = 0
+            cell_depth = cell_center - surface_y
+            if not quiet:
+                edges = layer.edges or layer.trace_edges()
+                light = 1.0 - min(edges[0][2], edges[1][2]) / (
+                    1.5 * _CAUSTIC_FALLOFF_DOTS * layer.scale
                 )
-            lighting_band = round(light * (len(lighting_levels) - 1))
+                if light > 0.0:
+                    light = light * light * (3.0 - 2.0 * light)
+                    if layer.occluder_ys is not None:
+                        clearance = layer.occluder_ys[col] - cell_center
+                        light *= max(
+                            0.0,
+                            min(
+                                1.0,
+                                (cell_depth - _SURFACE_RIM_DOTS) / _BACKGROUND_EFFECT_PADDING,
+                                clearance / _BACKGROUND_EFFECT_PADDING,
+                            ),
+                        )
+                    lighting_band = round(light * layer.lighting_steps)
             if cell_depth < _CREST_FADE_DOTS:
                 blend = max(0.0, cell_depth / _CREST_FADE_DOTS)
                 blend = blend * blend * (3.0 - 2.0 * blend)
-                crest_light = lighting_levels[0] + _CREST_LIGHTING_GAIN
-                level = crest_light + (lighting_levels[lighting_band] - crest_light) * blend
-                lighting_band = min(
-                    range(len(shade_levels)), key=lambda index: abs(shade_levels[index] - level)
+                shade_levels = layer.shades
+                crest_light = shade_levels[0] + _CREST_LIGHTING_GAIN
+                level = crest_light + (shade_levels[lighting_band] - crest_light) * blend
+                lighting_band = layer.shade_order[bisect_left(layer.shade_midpoints, level)]
+
+            code = layer.codes[depth_band][lighting_band]
+            if code is None:
+                shade = (
+                    (
+                        _SURFACE_SHADE
+                        + (layer.deep_shade - _SURFACE_SHADE) * depth_band / (layer.bands - 1)
+                    )
+                    * screen_shade
+                    * layer.brightness
                 )
-            color, rgb = codes[lighting_band]
+                code = _water_shade(active_color, shade * layer.shades[lighting_band])
+                layer.codes[depth_band][lighting_band] = code
             # Keep color runs open across blank texture to avoid excess SGR.
-            # Dim water needs finer color changes to retain its faint caustics.
-            tolerance = min(_COLOR_RUN_TOLERANCE, 1) if max(rgb) < 64 else _COLOR_RUN_TOLERANCE
-            if color != current_color and (
-                current_rgb is None
-                or not _styles.TRUECOLOR
-                or max(abs(a - b) for a, b in zip(rgb, current_rgb, strict=True)) > tolerance
-            ):
-                parts.append(color)
-                current_color = color
-                current_rgb = rgb
-            parts.append(chr(0x2800 + mask))
+            if code is not previous:
+                previous = code
+                color, rgb, tolerance = code
+                if color != current_color and (
+                    current_rgb is None
+                    or max(abs(a - b) for a, b in zip(rgb, current_rgb, strict=True)) > tolerance
+                ):
+                    append(color)
+                    current_color = color
+                    current_rgb = rgb
+            append(_BRAILLE_GLYPHS[mask])
 
         if current_color is not None:
-            parts.append(S.RST)
+            append(S.RST)
         rows.append("".join(parts))
 
     return rows
