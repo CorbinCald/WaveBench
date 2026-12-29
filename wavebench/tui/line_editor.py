@@ -22,6 +22,7 @@ import re
 import select
 import shutil
 import sys
+import time
 import unicodedata
 from collections.abc import Callable
 
@@ -33,6 +34,7 @@ try:
 except ImportError:
     _HAS_TTY = False
 
+from wavebench.tui.clock import FRAME_SECONDS, MIN_WAIT_SECONDS
 from wavebench.tui.styles import _vlen
 
 
@@ -107,14 +109,15 @@ def _read_line(
     prompt: str,
     history: list[str] | None = None,
     on_idle: Callable | None = None,
-    idle_timeout: float = 0.07,
+    idle_timeout: float = FRAME_SECONDS,
 ) -> str:
     """Read a line with basic editing and history.
 
     Supports left/right, Ctrl+left/right, home/end, backspace/delete, Ctrl+A/E/K/U/W,
     up/down for history, and raises *_TabEscape* on Tab or Escape.
-    If *on_idle* is provided, it is called while waiting for input. Returning
-    True asks the editor to repaint its text and cursor after a screen redraw.
+    If *on_idle* is provided, it is called every *idle_timeout* seconds, between
+    keystrokes if need be. Returning True asks the editor to repaint its text and
+    cursor after a screen redraw.
     """
     if not _HAS_TTY:
         return input(re.sub(r"\033\[[0-9;]*m", "", prompt))
@@ -130,7 +133,7 @@ def _read_line(
 
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
-    _idle_timeout = idle_timeout if on_idle else None
+    idle_due = time.monotonic() + idle_timeout
     try:
         # TCSANOW, not the default TCSAFLUSH: someone who picks a mode and
         # keeps typing must not have those first prompt characters discarded.
@@ -138,8 +141,11 @@ def _read_line(
         sys.stdout.write("\033[?2004h")  # enable bracketed paste
         sys.stdout.flush()
         while True:
-            ready, _, _ = select.select([fd], [], [], _idle_timeout)
+            # Count time spent typing and drawing, so neither holds the animation back.
+            wait = max(MIN_WAIT_SECONDS, idle_due - time.monotonic()) if on_idle else None
+            ready, _, _ = select.select([fd], [], [], wait)
             if not ready:
+                idle_due = time.monotonic() + idle_timeout
                 if on_idle and on_idle() is True:
                     _redraw_input(prompt, buf, cursor)
                 continue

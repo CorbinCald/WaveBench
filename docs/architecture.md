@@ -116,6 +116,7 @@ The package intentionally re-exports common entry points from package
 | Build/repair limits, notices, recovery, scheduling, attempt admission | `wavebench/harness/session.py` |
 | Subagent tool, admission, caps, and reports | `wavebench/harness/subagents.py`, `commands.py` |
 | Subagents setup screen | `wavebench/tui/menus/subagents_menu.py` |
+| Wave drawing, and the clock that sets its speed | `wavebench/tui/progress/wave.py`, `wavebench/tui/clock.py` |
 | Reasoning-effort payload formats and per-model effort mapping | `wavebench/api.py` (`_reasoning_attempts`, `_supported_efforts`) |
 | Model catalog ranking, default text/TTS mappings, and TTS model/voice/format helpers | `wavebench/models.py` |
 | Code extraction from model responses | `wavebench/parsers.py` and `wavebench/modes/code.py` |

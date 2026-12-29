@@ -35,6 +35,7 @@ from wavebench.storage import (
     save_models,
 )
 from wavebench.tui.analytics import display_analytics
+from wavebench.tui.clock import FrameClock
 from wavebench.tui.input import _read_key_timeout, hold_raw
 from wavebench.tui.line_editor import _read_line, _TabEscape
 from wavebench.tui.menus import run_config_menu
@@ -364,12 +365,13 @@ def main() -> None:
             print()
 
         _PROMPT_ROW = 9
-        _wave_tick = 0
+        _wave_clock = FrameClock()
         _idle_size = shutil.get_terminal_size((80, 24))
         _selecting_mode = not mode_from_cli
 
         def _wave_idle() -> bool:
-            nonlocal _wave_tick, _idle_size
+            nonlocal _idle_size
+            _wave_clock.advance()
             term = shutil.get_terminal_size((80, 24))
             resized = term != _idle_size
             if resized:
@@ -391,14 +393,13 @@ def main() -> None:
             _wh = term.lines - _wt
             _ww = term.columns - 2
             if _wh >= 3 and _ww >= 10:
-                _wf = render_idle_wave(_wave_tick, _ww, _wh)
+                _wf = render_idle_wave(_wave_clock.tick, _ww, _wh)
                 _buf = [f"\x1b[{_wt + _i};2H{_rs}" for _i, _rs in enumerate(_wf)]
                 # The frame is far bigger than one PTY write, so the terminal
                 # would otherwise repaint mid-stream and stamp its block cursor
                 # onto a random wave cell.  See ``overlay_frame``.
                 sys.stdout.write(overlay_frame("".join(_buf)))
                 sys.stdout.flush()
-            _wave_tick += 1
             # The editor owns the text buffer and can restore it after a full
             # redraw, including a cursor positioned in the middle of the text.
             return resized
@@ -441,7 +442,7 @@ def main() -> None:
                     # output rules ("\n" implies "\r") apply below.
                     with hold_raw():
                         while True:
-                            key = _read_key_timeout(0.07)
+                            key = _read_key_timeout(_wave_clock.wait())
                             if key is None:
                                 _wave_idle()
                             elif key in (

@@ -7,7 +7,8 @@ before any user output lands, and the final Run Results box rendered on
 
 Streaming character counts come in via ``register`` / ``update`` /
 ``unregister``; parsing-phase state via ``mark_parsing`` / ``finish_parsing``.
-The animation loop in ``_animate`` reads that state once per frame (~80 ms).
+The animation loop in ``_animate`` reads that state once per frame (~80 ms);
+its waves move by elapsed time, so late or extra frames never change their speed.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from wavebench.harness.accounting import (
 from wavebench.harness.failure import failure_summary
 from wavebench.tui import styles as _styles
 from wavebench.tui.analytics.cost import compute_cost
+from wavebench.tui.clock import FrameClock
 from wavebench.tui.progress.wave import (
     BAR_WIDTH,
     _render_pre_wave_bar,
@@ -1338,9 +1340,11 @@ class ProgressTracker:
         self._rendered = True
 
     async def _animate(self) -> None:
-        idx = 0
+        clock = FrameClock()
         try:
             while self._running:
+                steps = clock.advance()
+                idx = int(clock.tick)
                 if self._entered_alt_screen:
                     _clear_seq = "\033[H"
                 elif self._drawn_lines > 0:
@@ -1467,7 +1471,7 @@ class ProgressTracker:
                             rate_scale = 50_000.0 if self._progress_unit == "bytes" else 200.0
                             rf = min(1.0, math.sqrt(max(0.0, rate) / rate_scale))
                             spd = 0.12 + 0.33 * rf
-                            self._phases[name] = self._phases.get(name, 0.0) + spd
+                            self._phases[name] = self._phases.get(name, 0.0) + spd * steps
 
                             rate_s = ""
                             if self._progress_unit == "bytes":
@@ -1597,16 +1601,17 @@ class ProgressTracker:
                     )
                     volume_factor = self._wave_volume_factor(gross_chars)
                     target = min(1.0, max(rate_target, volume_factor) * 0.6 + volume_factor * 0.4)
-                    self._wave_intensity += (target - self._wave_intensity) * 0.04
+                    easing = 1.0 - 0.96**steps
+                    self._wave_intensity += (target - self._wave_intensity) * easing
 
                     wave_spd = _wave_phase_step(self._wave_intensity) * (1.0 + 0.15 * volume_factor)
-                    self._wave_phase += wave_spd
+                    self._wave_phase += wave_spd * steps
 
                     remaining = max(0, term.lines - lines)
                     if remaining > 0:
                         wave_w = max(10, term.columns - 2)
                         wave_frames = render_idle_wave(
-                            idx,
+                            clock.tick,
                             wave_w,
                             remaining,
                             self._wave_intensity,
@@ -1620,9 +1625,8 @@ class ProgressTracker:
                 loop = asyncio.get_running_loop()
                 await loop.run_in_executor(None, self._flush_frame, frame)
                 self._drawn_lines = lines
-                idx += 1
                 # Wake for the next metric snapshot even between animation frames.
-                delay = 0.08
+                delay = clock.wait()
                 now = time.monotonic()
                 for sample in self._harness_samples.values():
                     remaining = sample["updated"] + self.HARNESS_SAMPLE_INTERVAL - now

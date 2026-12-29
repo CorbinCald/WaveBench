@@ -24,9 +24,11 @@ import sys
 import termios
 import time
 import tty
+from itertools import pairwise
 
 import pytest
 
+from wavebench.tui import line_editor
 from wavebench.tui.input import _read_key_timeout, hold_raw
 from wavebench.tui.line_editor import _read_line
 
@@ -192,6 +194,36 @@ def test_editor_restores_text_and_cursor_after_an_idle_screen_redraw(pty_stdin, 
     # Repaint the existing text, then move left to the original edit position.
     assert "\033[2J\033[9;1H\r> wave\033[K\033[1D" in capsys.readouterr().out
     assert termios.tcgetattr(slave) == before
+
+
+def test_editor_keeps_animating_while_a_key_repeats(pty_stdin, monkeypatch) -> None:
+    """Keys closer together than frames once postponed every frame until typing stopped."""
+    master, slave = pty_stdin
+    now = 0.0
+    frames: list[float] = []
+    arrivals = [0.033 * i for i in range(1, 61)]
+
+    def select_on_fake_clock(readers, _writers, _errors, timeout):
+        nonlocal now
+        if arrivals[0] > now + timeout:
+            now += timeout
+            return [], [], []
+        now = max(now, arrivals.pop(0))
+        os.write(master, b"x" if arrivals else b"\r")
+        return readers, [], []
+
+    def draw() -> None:
+        nonlocal now
+        frames.append(now)
+        now += 0.03
+
+    monkeypatch.setattr(line_editor.time, "monotonic", lambda: now)
+    monkeypatch.setattr(line_editor.select, "select", select_on_fake_clock)
+
+    assert _read_line("> ", on_idle=draw) == "x" * 59
+    gaps = [after - before for before, after in pairwise(frames)]
+    assert len(gaps) > 15
+    assert max(gaps) < 0.12
 
 
 @pytest.mark.parametrize(
